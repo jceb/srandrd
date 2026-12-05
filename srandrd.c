@@ -31,6 +31,13 @@ struct OutputConnection
 };
 
 char *CON_EVENTS[] = { "connected", "disconnected", "unknown" };
+#define NUM_CON_EVENTS (sizeof(CON_EVENTS) / sizeof(CON_EVENTS[0]))
+
+static const char *
+con_event(Connection c)
+{
+	return (c >= 0 && (size_t) c < NUM_CON_EVENTS) ? CON_EVENTS[c] : "unknown";
+}
 
 OutputConnection *CONNECTIONS = 0;
 
@@ -193,7 +200,7 @@ get_edid(Display * dpy, RROutput out, char *edid, int edidlen)
 				snprintf(edid, edidlen, "%04X%04X%08X", vendor, product, serial);
 				len = EDID_SIZE;
 			}
-			free(p);
+			XFree(p);
 		}
 	}
 	return len;
@@ -221,6 +228,9 @@ iter_crtcs(Display * dpy, void (*f) (Display *, char *, char *, int))
 						continue;
 					}
 					info = XRRGetOutputInfo(dpy, sr, mi[j].outputs[k]);
+					if (info == NULL) {
+						continue;
+					}
 					edidlen = get_edid(dpy, mi[j].outputs[k], edid, EDID_SIZE);
 					CONNECTIONS = cache_connection(CONNECTIONS, mi[j].outputs[k], edid, edidlen, sid);
 					f(dpy, info->name, edid, sid);
@@ -250,7 +260,10 @@ pid_t
 emit(Display * dpy, char *output, char *event, char *edid, char *screenid)
 {
 	pid_t pid;
-	if ((pid = fork()) == 0) {
+	if ((pid = fork()) == -1) {
+		return -1;
+	}
+	if (pid == 0) {
 		if (dpy) {
 			close(ConnectionNumber(dpy));
 		}
@@ -260,6 +273,7 @@ emit(Display * dpy, char *output, char *event, char *edid, char *screenid)
 		setenv("SRANDRD_EDID", edid, True);
 		setenv("SRANDRD_SCREENID", screenid, True);
 		execvp(ARGV[ARGS], &(ARGV[ARGS]));
+		_exit(127);
 	}
 	return waitpid(pid, NULL, 0);
 }
@@ -333,15 +347,20 @@ cache_connection(OutputConnection * head, RROutput output, char *edid, int edidl
 	memset(ocon, 0, sizeof(OutputConnection));
 	ocon->output = output;
 
-	ocon->edid = malloc(sizeof(char) * EDID_SIZE);
-	memset(ocon->edid, 0, EDID_SIZE);
+	ocon->edid = calloc(EDID_SIZE, sizeof(char));
 	die_if_null(ocon->edid);
 
+	if (edidlen < 0 || edidlen > EDID_SIZE) {
+		edidlen = 0;
+	}
 	ocon->edidlen = edidlen;
-	strncpy(ocon->edid, edid, edidlen);
+	memcpy(ocon->edid, edid, edidlen);
+	ocon->edid[EDID_SIZE - 1] = 0;
 
 	ocon->sid = sid;
 
+	/* replace any stale entry for this output to avoid unbounded growth */
+	head = remove_output_connection(head, output);
 	return add_output_connection(head, ocon);
 }
 
@@ -352,13 +371,20 @@ process_events(Display * dpy, int verbose)
 	XRROutputInfo *info;
 	XEvent ev;
 	char edid[EDID_SIZE], screenid[SCREENID_SIZE];
-	int i, edidlen;
+	int i, edidlen, event_base, error_base;
 
+	if (!XRRQueryExtension(dpy, &event_base, &error_base)) {
+		xerror("RandR extension not available\n");
+	}
 	XRRSelectInput(dpy, DefaultRootWindow(dpy), RROutputChangeNotifyMask);
 	XSync(dpy, False);
 	XSetIOErrorHandler((XIOErrorHandler) error_handler);
 	while (1) {
 		if (!XNextEvent(dpy, &ev)) {
+			if (ev.type != event_base + RRNotify ||
+				((XRRNotifyEvent *) &ev)->subtype != RRNotify_OutputChange) {
+				continue;
+			}
 			i = -1;
 			edidlen = 0;
 			memset(edid, 0, EDID_SIZE);
@@ -377,13 +403,14 @@ process_events(Display * dpy, int verbose)
 				continue;
 			}
 
-			if (strncmp(CON_EVENTS[info->connection], "disconnected", 12) == 0) {
+			if (info->connection == RR_Disconnected) {
 				/* retrieve edid and screen information from cache */
 				OutputConnection *ocon = get_output_connection(CONNECTIONS, OCNE(&ev)->output);
 				if (ocon) {
 					i = ocon->sid;
 					edidlen = ocon->edidlen;
-					strncpy(edid, ocon->edid, edidlen);
+					memcpy(edid, ocon->edid, EDID_SIZE);
+					edid[EDID_SIZE - 1] = 0;
 					CONNECTIONS = remove_output_connection(CONNECTIONS, OCNE(&ev)->output);
 				}
 			}
@@ -397,7 +424,7 @@ process_events(Display * dpy, int verbose)
 			}
 
 			if (verbose) {
-				printf("Event: %s %s\n", info->name, CON_EVENTS[info->connection]);
+				printf("Event: %s %s\n", info->name, con_event(info->connection));
 				printf("Time: %lu\n", info->timestamp);
 				if (info->crtc == 0) {
 					printf("Size: %lumm x %lumm\n", info->mm_width, info->mm_height);
@@ -417,7 +444,7 @@ process_events(Display * dpy, int verbose)
 					printf("EDID (vendor, product, serial): not available\n");
 				}
 			}
-			emit(dpy, info->name, CON_EVENTS[info->connection], edid, screenid);
+			emit(dpy, info->name, (char *) con_event(info->connection), edid, screenid);
 			XRRFreeScreenResources(sr);
 			XRRFreeOutputInfo(info);
 		}
@@ -491,9 +518,18 @@ main(int argc, char **argv)
 		}
 		setsid();
 
-		close(STDIN_FILENO);
-		close(STDERR_FILENO);
-		close(STDOUT_FILENO);
+		{
+			int fd = open("/dev/null", O_RDWR);
+			if (fd == -1) {
+				xerror("Could not open /dev/null\n");
+			}
+			dup2(fd, STDIN_FILENO);
+			dup2(fd, STDOUT_FILENO);
+			dup2(fd, STDERR_FILENO);
+			if (fd > STDERR_FILENO) {
+				close(fd);
+			}
+		}
 	}
 	signal(SIGCHLD, catch_child);
 
